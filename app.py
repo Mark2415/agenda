@@ -90,20 +90,26 @@ def main() -> None:
             return
 
     allowed = actor.permissions
+    manages_accounts = bool(allowed & {"user.manage", "request.approve"})
     pages = [
         ("tugas", "Tugas", "checklist", True),
         ("ajukan_tugas", "Ajukan tugas", "add_task", "task.request" in allowed),
         ("kelola_tugas", "Kelola tugas", "edit_calendar", "task.manage" in allowed),
         ("laporan", "Laporan", "bar_chart", "report.view" in allowed),
-        ("akun", "Akun", "manage_accounts", bool(allowed & {"user.manage", "request.create", "request.approve"})),
-        ("proyek", "Proyek", "folder", "project.manage" in allowed),
-        ("role", "Role", "shield_person", "role.manage" in allowed),
-        ("status_online", "Status online", "wifi", "presence.view" in allowed),
+        ("akun", "Ajukan akun", "person_add", "request.create" in allowed and not manages_accounts),
+        ("proyek", "Proyek", "folder", bool(allowed & {"project.manage", "task.manage"})),
         ("tim", "Struktur tim", "account_tree", True),
         ("pengaturan", "Pengaturan", "settings", True),
     ]
-    navigation = st.navigation([st.Page(f"views/{file}.py", title=title, icon=f":material/{icon}:")
-                                for file, title, icon, show in pages if show], position="top")
+    admin_pages = [
+        ("akun", "Akun", "manage_accounts", manages_accounts),
+        ("role", "Role", "shield_person", "role.manage" in allowed),
+        ("status_online", "Status online", "wifi", "presence.view" in allowed),
+        ("log", "Log", "history", "user.manage" in allowed),
+    ]
+    menu = {title: [st.Page(f"views/{file}.py", title=name, icon=f":material/{icon}:") for file, name, icon, show in group if show]
+            for title, group in (("", pages), ("Kontrol admin", admin_pages))}
+    navigation = st.navigation({title: group for title, group in menu.items() if group}, position="top")
     with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center"):
         st.markdown(f"**{ui.plain(actor.full_name)}** ({ui.plain(actor.role)})", width="content")
         if st.button("Logout", icon=":material/logout:"):

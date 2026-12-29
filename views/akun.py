@@ -74,11 +74,12 @@ def edit_form(con, uid: int, roles: dict) -> None:
 
 with db.session() as con:
     uid = ui.user_id()
-    st.title("Akun")
     allowed = get_actor(con, uid).permissions
+    st.title("Akun" if allowed & {"user.manage", "request.approve"} else "Ajukan akun")
     role_names = {r["id"]: r["name"] for r in accounts.list_roles(con)}
     sections = {"Permohonan": lambda: show_requests(con, uid, "request.approve" in allowed)}
-    if "request.create" in allowed:
+    # Whoever may create accounts has no need to ask for one.
+    if "request.create" in allowed and "user.manage" not in allowed:
         sections["Ajukan akun"] = lambda: request_form(con, uid)
     if "user.manage" in allowed:
         sections["Buat akun"] = lambda: create_form(con, uid, role_names)

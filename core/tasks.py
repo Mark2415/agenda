@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import date
 
-from core import clock
+from core import clock, logs
 from core.access import get_actor, is_member, require
 from core.db import transaction
 from core.errors import AgendaError, PermissionDenied
@@ -47,7 +47,9 @@ def create_task(con: sqlite3.Connection, user_id: int, project_id: int, title: s
     title, description = _content(title, description, priority)
     with transaction(con):
         require(con, user_id, "task.manage", project_id)
-        return _insert_task(con, user_id, project_id, title, description, assignee_id, priority, due)
+        task_id = _insert_task(con, user_id, project_id, title, description, assignee_id, priority, due)
+        logs.add(con, user_id, f"Tambah tugas: {_label(con, task_id)}")
+        return task_id
 
 
 def update_task(con: sqlite3.Connection, user_id: int, task_id: int, title: str, description: str,
@@ -63,6 +65,15 @@ def update_task(con: sqlite3.Connection, user_id: int, task_id: int, title: str,
             _check_due(due)
         con.execute("""UPDATE tasks SET title = ?, description = ?, assignee_id = ?, priority = ?, due_date = ?, updated_at = ?
                        WHERE id = ?""", (title, description, assignee_id, priority, _iso(due), clock.utc_now(), task_id))
+        logs.add(con, user_id, f"Ubah tugas: {_label(con, task_id)}")
+
+
+def delete_task(con: sqlite3.Connection, user_id: int, task_id: int) -> None:
+    """Pins go with the task. A proposal it came from stays, as history."""
+    with transaction(con):
+        require(con, user_id, "task.manage", task_id=task_id)
+        logs.add(con, user_id, f"Hapus tugas: {_label(con, task_id)}")
+        con.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
 
 
 def change_status(con: sqlite3.Connection, user_id: int, task_id: int, new_status: str) -> None:
@@ -72,6 +83,7 @@ def change_status(con: sqlite3.Connection, user_id: int, task_id: int, new_statu
         if NEXT_STATUS[current] != new_status:
             raise AgendaError("Status tugas sudah berubah atau perubahan ini tidak boleh. Muat ulang halaman.")
         con.execute("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?", (new_status, clock.utc_now(), task_id))
+        logs.add(con, user_id, f"Status {STATUSES[new_status]}: {_label(con, task_id)}")
 
 
 def set_pin(con: sqlite3.Connection, user_id: int, task_id: int, pinned: bool) -> None:
@@ -92,9 +104,11 @@ def request_task(con: sqlite3.Connection, user_id: int, project_id: int, title: 
         if not is_member(con, project_id, user_id):
             raise PermissionDenied("Hanya anggota proyek yang bisa mengajukan tugas.")
         _check_due(due)
-        return con.execute("""INSERT INTO task_requests (project_id, requested_by, title, description, priority, due_date)
-                              VALUES (?, ?, ?, ?, ?, ?)""",
-                           (project_id, user_id, title, description, priority, _iso(due))).lastrowid
+        request_id = con.execute("""INSERT INTO task_requests (project_id, requested_by, title, description, priority, due_date)
+                                    VALUES (?, ?, ?, ?, ?, ?)""",
+                                 (project_id, user_id, title, description, priority, _iso(due))).lastrowid
+        logs.add(con, user_id, f"Ajukan tugas: {title}")
+        return request_id
 
 
 def my_task_requests(con: sqlite3.Connection, user_id: int) -> list[sqlite3.Row]:
@@ -120,6 +134,7 @@ def approve_task_request(con: sqlite3.Connection, user_id: int, request_id: int,
                                assignee_id, priority, due)
         con.execute("UPDATE task_requests SET status = 'approved', decided_by = ?, decided_at = ?, task_id = ? WHERE id = ?",
                     (user_id, clock.utc_now(), task_id, request_id))
+        logs.add(con, user_id, f"Acc pengajuan tugas: {_label(con, task_id)}")
         return task_id
 
 
@@ -127,9 +142,10 @@ def reject_task_request(con: sqlite3.Connection, user_id: int, request_id: int, 
     if not reason.strip():
         raise AgendaError("Alasan penolakan wajib diisi.")
     with transaction(con):
-        _pending_task_request(con, user_id, request_id)
+        request = _pending_task_request(con, user_id, request_id)
         con.execute("UPDATE task_requests SET status = 'rejected', decided_by = ?, decided_at = ?, reason = ? WHERE id = ?",
                     (user_id, clock.utc_now(), reason.strip(), request_id))
+        logs.add(con, user_id, f"Tolak pengajuan tugas: {request['title']}")
 
 
 # --- report ---------------------------------------------------------------------------------------
@@ -163,6 +179,11 @@ def _pending_task_request(con: sqlite3.Connection, user_id: int, request_id: int
     if row["status"] != "pending":
         raise AgendaError("Pengajuan ini sudah diputuskan.")
     return row
+
+
+def _label(con: sqlite3.Connection, task_id: int) -> str:
+    return "{} ({})".format(*con.execute(
+        "SELECT t.title, p.name FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.id = ?", (task_id,)).fetchone())
 
 
 def _insert_task(con, user_id, project_id, title, description, assignee_id, priority, due) -> int:

@@ -30,7 +30,8 @@ def apply_theme(actor: Actor | None) -> None:
         .stMainBlockContainer [data-testid="stText"] * {{ color: {text}; }}
         .stMainBlockContainer [data-testid="stAlert"] [data-testid="stMarkdownContainer"] {{ color: #1f2937; }}
         [data-testid="stColorPickerBlock"] {{ border: 1px solid #9ca3af; }}
-        .stMainBlockContainer summary:hover {{ color: {text}; }}
+        /* Streamlit gives an open expander a light header, which hides light text. */
+        .stMainBlockContainer summary, .stMainBlockContainer summary:hover {{ background: transparent !important; color: {text}; }}
         h1, h2, h3 {{ color: {text}; }}
         [data-testid="stHeader"], [data-testid="stSidebar"] {{ background: {menu}; }}
         [data-testid="stHeader"] :is(a, button, span), [data-testid="stSidebar"] :is(a, button, span) {{ color: {on_menu}; }}

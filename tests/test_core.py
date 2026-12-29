@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from core import access, accounts, clock, colors, db, holidays, notices, projects, tasks
+from core import access, accounts, clock, colors, db, holidays, logs, notices, projects, tasks
 from core.errors import AgendaError, PermissionDenied
 
 PASSWORD = "contoh-password"
@@ -248,6 +248,60 @@ class CoreTest(unittest.TestCase):
             projects.set_members(self.con, self.admin, self.project, [])
         self.assertEqual(len(projects.members(self.con, self.pic, self.project)), 3)
 
+    def test_request_project(self):
+        self.assertEqual([p["name"] for p in projects.requestable_projects(self.con, self.pic2)], ["Proyek A"])
+        rid = projects.request_project(self.con, self.pic2, self.project)
+        for project in (self.project, self.other):  # already asked, already theirs
+            with self.assertRaises(AgendaError):
+                projects.request_project(self.con, self.pic2, project)
+        for user in (self.staff, self.admin):
+            with self.assertRaises(PermissionDenied):
+                projects.request_project(self.con, user, self.project)
+        with self.assertRaises(PermissionDenied):
+            projects.approve_project_request(self.con, self.pic2, rid)
+        self.assertEqual(self.notices(self.admin), [("Permintaan proyek masuk", "Proyek A, dari PIC Dua")])
+        ask = tasks.request_task(self.con, self.staff, self.project, "Ide")
+        with self.assertRaises(PermissionDenied):
+            tasks.approve_task_request(self.con, self.pic2, ask, self.staff, 2, None)
+        projects.approve_project_request(self.con, self.admin, rid)
+        tasks.approve_task_request(self.con, self.pic2, ask, self.staff, 2, None)
+        self.assertIn(("Permintaan proyek di-acc", "Proyek A"), self.notices(self.pic2))
+        self.assertEqual(projects.managed_projects(self.con, self.pic), [])
+        with self.assertRaisesRegex(AgendaError, "sudah diputuskan"):
+            projects.approve_project_request(self.con, self.admin, rid)
+
+    def test_request_project_rejected(self):
+        rid = projects.request_project(self.con, self.pic2, self.project)
+        with self.assertRaises(AgendaError):
+            projects.reject_project_request(self.con, self.admin, rid, " ")
+        projects.reject_project_request(self.con, self.admin, rid, "Sudah ada PIC")
+        self.assertEqual(self.notices(self.pic2), [("Permintaan proyek ditolak", "Proyek A. Alasan: Sudah ada PIC")])
+        rid = projects.request_project(self.con, self.pic2, self.project)
+        accounts.update_user(self.con, self.admin, self.pic2, "PIC Dua", 2, True)
+        projects.set_pic(self.con, self.admin, self.other, None)
+        accounts.update_user(self.con, self.admin, self.pic2, "PIC Dua", 3, True)
+        with self.assertRaisesRegex(AgendaError, "PIC harus"):
+            projects.approve_project_request(self.con, self.admin, rid)
+
+    def test_delete_project(self):
+        rid = tasks.request_task(self.con, self.staff, self.project, "Ide")
+        tasks.set_pin(self.con, self.staff, tasks.approve_task_request(self.con, self.pic, rid, self.staff, 1, None), True)
+        accounts.request_account(self.con, self.pic, self.project, "baru", "Orang Baru")
+        projects.set_my_style(self.con, self.staff, self.project, "X", "#ffffff", "#000000")
+        projects.set_members(self.con, self.admin, self.other, [self.staff])
+        kept = tasks.create_task(self.con, self.pic2, self.other, "Tetap", assignee_id=self.staff)
+        with self.assertRaises(PermissionDenied):
+            projects.delete_project(self.con, self.pic, self.project)
+        self.assertEqual(projects.contents(self.con, self.admin, self.project),
+                         {"task_requests": 1, "tasks": 1, "account_requests": 1})
+        projects.delete_project(self.con, self.admin, self.project)
+        self.assertEqual([p["id"] for p in projects.managed_projects(self.con, self.admin)], [self.other])
+        self.assertEqual([t["id"] for t in tasks.list_tasks(self.con, self.admin)], [kept])
+        self.assertEqual(self.con.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertEqual(accounts.login(self.con, "staff1", PASSWORD), self.staff)
+        with self.assertRaisesRegex(AgendaError, "tidak ditemukan"):
+            projects.delete_project(self.con, self.admin, self.project)
+
     def test_role_tree(self):
         tree = projects.role_tree(self.con, self.staff)
         self.assertEqual([p["name"] for p in tree["admins"]], ["Admin"])
@@ -394,6 +448,57 @@ class CoreTest(unittest.TestCase):
         with self.assertRaises(PermissionDenied):
             tasks.update_task(self.con, self.staff, tid, "Judul", "", self.staff, 1, past)
 
+    def test_delete_task(self):
+        rid = tasks.request_task(self.con, self.staff, self.project, "Ide")
+        tid = tasks.approve_task_request(self.con, self.pic, rid, self.staff, 1, None)
+        tasks.set_pin(self.con, self.staff, tid, True)
+        for user in (self.staff, self.pic2):
+            with self.assertRaises(PermissionDenied):
+                tasks.delete_task(self.con, user, tid)
+        self.assertEqual(self.titles(self.staff), ["Ide"])
+        tasks.delete_task(self.con, self.pic, tid)
+        self.assertEqual(self.titles(self.admin), [])
+        self.assertEqual(self.con.execute("SELECT count(*) FROM task_pins").fetchone()[0], 0)
+        request = tasks.my_task_requests(self.con, self.staff)[0]
+        self.assertEqual((request["status"], request["task_id"]), ("approved", None))
+        with self.assertRaisesRegex(AgendaError, "tidak ditemukan"):
+            tasks.delete_task(self.con, self.pic, tid)
+
+    # activity log
+
+    def actions(self):
+        return [e["action"] for entries in logs.by_hour(self.con, self.admin).values() for e in entries]
+
+    def test_log_records_changes(self):
+        tid = self.task("Surat")
+        tasks.change_status(self.con, self.staff, tid, "in_progress")
+        tasks.delete_task(self.con, self.admin, tid)
+        self.assertEqual(self.actions()[:3], ["Hapus tugas: Surat (Proyek A)", "Status Dikerjakan: Surat (Proyek A)",
+                                              "Tambah tugas: Surat (Proyek A)"])
+        self.assertNotIn(PASSWORD, " ".join(self.actions()))
+        before = self.actions()
+        with self.assertRaises(PermissionDenied):
+            tasks.create_task(self.con, self.staff, self.project, "Tidak boleh")
+        self.assertEqual(self.actions(), before)
+
+    def test_log_only_for_admin(self):
+        for user in (self.pic, self.staff):
+            with self.assertRaises(PermissionDenied):
+                logs.by_hour(self.con, user)
+
+    def test_log_by_hour_and_deleted_after_a_day(self):
+        self.con.execute("DELETE FROM activity_logs")
+        now = datetime(2026, 12, 29, 6, 30, tzinfo=timezone.utc)
+        for minutes, action in ((24 * 60, "sehari"), (24 * 60 - 1, "hampir"), (31, "jam lalu"), (5, "baru"), (0, "kini")):
+            self.con.execute("INSERT INTO activity_logs (user_id, action, created_at) VALUES (?, ?, ?)",
+                             (self.admin, action, (now - timedelta(minutes=minutes)).strftime(clock.DB_FORMAT)))
+        at = lambda plus=0: (now + timedelta(minutes=plus)).strftime(clock.DB_FORMAT)
+        with mock.patch.object(clock, "utc_now", at):
+            hours = logs.by_hour(self.con, self.admin)
+        self.assertEqual({h: [e["action"] for e in v] for h, v in hours.items()},
+                         {"29-12-2026 13:00": ["kini", "baru"], "29-12-2026 12:00": ["jam lalu"], "28-12-2026 13:00": ["hampir"]})
+        self.assertEqual(self.con.execute("SELECT count(*) FROM activity_logs").fetchone()[0], 4)
+
     def test_task_request(self):
         rid = tasks.request_task(self.con, self.staff, self.project, "Ide")
         self.assertEqual(self.titles(self.admin), [])
@@ -480,6 +585,22 @@ class CoreTest(unittest.TestCase):
             self.assertEqual(self.columns(con), self.columns(self.con))
             self.assertEqual(accounts.login(con, "lama", PASSWORD), 1)
         self.assertTrue(path.with_name("v2.db.v2.bak").exists())
+
+    def test_upgrade_from_version_3(self):
+        path = Path(self.folder.name) / "v3.db"
+        old = sqlite3.connect(path)
+        old.executescript((Path(__file__).parent / "schema_v3.sql").read_text(encoding="utf-8"))
+        old.executescript("""INSERT INTO users (id, username, full_name, password_hash, role_id) VALUES (1, 'lama', 'Lama', 'x', 1);
+                             INSERT INTO projects (name, code) VALUES ('Satu', 'SATU');
+                             INSERT INTO tasks (project_id, title, created_by) VALUES (1, 'Tugas lama', 1);
+                             PRAGMA user_version = 3;""")
+        old.close()
+        with db.session(path) as con:
+            self.assertEqual(self.columns(con), self.columns(self.con))
+            self.assertEqual([t["title"] for t in tasks.list_tasks(con, 1)], ["Tugas lama"])
+            tasks.delete_task(con, 1, 1)
+            self.assertEqual(len(logs.by_hour(con, 1)), 1)
+        self.assertTrue(path.with_name("v3.db.v3.bak").exists())
 
     @staticmethod
     def columns(con):

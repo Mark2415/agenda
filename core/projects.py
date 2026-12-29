@@ -5,10 +5,13 @@ from __future__ import annotations
 import re
 import sqlite3
 
-from core import colors
+from core import clock, colors, logs
 from core.access import ADMIN_LEVEL, get_actor, is_member, require, role_permissions
 from core.db import transaction
 from core.errors import AgendaError, PermissionDenied
+
+# In this order: a task request points to its task, and both point to the project's members.
+_CONTENTS = ("task_requests", "tasks", "account_requests")
 
 
 def managed_projects(con: sqlite3.Connection, user_id: int) -> list[sqlite3.Row]:
@@ -53,8 +56,10 @@ def create_project(con: sqlite3.Connection, user_id: int, name: str, pic_id: int
         if con.execute("SELECT 1 FROM projects WHERE lower(name) = lower(?)", (name,)).fetchone():
             raise AgendaError("Nama proyek sudah dipakai.")
         _check_pic(con, pic_id)
-        return con.execute("INSERT INTO projects (name, pic_id, code) VALUES (?, ?, ?)",
-                           (name, pic_id, _new_code(con, name))).lastrowid
+        new_id = con.execute("INSERT INTO projects (name, pic_id, code) VALUES (?, ?, ?)",
+                             (name, pic_id, _new_code(con, name))).lastrowid
+        logs.add(con, user_id, f"Buat proyek: {name}")
+        return new_id
 
 
 def styles(con: sqlite3.Connection, user_id: int) -> dict[int, dict]:
@@ -78,6 +83,7 @@ def set_default_style(con: sqlite3.Connection, user_id: int, project_id: int, co
         if con.execute("SELECT 1 FROM projects WHERE code = ? AND id <> ?", (code, project_id)).fetchone():
             raise AgendaError("Kode ini sudah dipakai proyek lain.")
         con.execute("UPDATE projects SET code = ?, color = ? WHERE id = ?", (code, color, project_id))
+        logs.add(con, user_id, f"Ubah warna dan kode proyek: {_name(con, project_id)}")
 
 
 def set_my_style(con: sqlite3.Connection, user_id: int, project_id: int, code: str, color: str, text_color: str) -> None:
@@ -108,6 +114,7 @@ def set_pic(con: sqlite3.Connection, user_id: int, project_id: int, pic_id: int 
         _check_pic(con, pic_id)
         if con.execute("UPDATE projects SET pic_id = ? WHERE id = ?", (pic_id, project_id)).rowcount == 0:
             raise AgendaError("Proyek tidak ditemukan.")
+        logs.add(con, user_id, f"Ubah PIC proyek: {_name(con, project_id)}")
 
 
 def set_members(con: sqlite3.Connection, user_id: int, project_id: int, member_ids: list[int]) -> None:
@@ -128,6 +135,80 @@ def set_members(con: sqlite3.Connection, user_id: int, project_id: int, member_i
                 raise AgendaError(f"{active[uid]} masih punya tugas atau pengajuan di proyek ini, jadi tidak bisa dikeluarkan.") from e
         con.executemany("INSERT INTO project_members (project_id, user_id) VALUES (?, ?)",
                         [(project_id, uid) for uid in wanted - current])
+        logs.add(con, user_id, f"Ubah anggota proyek: {_name(con, project_id)}")
+
+
+# --- requests to lead a project -------------------------------------------------------------------
+
+def requestable_projects(con: sqlite3.Connection, user_id: int) -> list[sqlite3.Row]:
+    """Projects a PIC may ask for: not theirs, and not already asked for."""
+    _may_request(con, user_id)
+    return con.execute("""SELECT p.id, p.name, u.full_name AS pic FROM projects p LEFT JOIN users u ON u.id = p.pic_id
+                          WHERE p.pic_id IS NOT :uid AND NOT EXISTS (SELECT 1 FROM project_requests r
+                                WHERE r.project_id = p.id AND r.requested_by = :uid AND r.status = 'pending')
+                          ORDER BY p.name COLLATE NOCASE""", {"uid": user_id}).fetchall()
+
+
+def request_project(con: sqlite3.Connection, user_id: int, project_id: int) -> int:
+    with transaction(con):
+        if project_id not in {p["id"] for p in requestable_projects(con, user_id)}:
+            raise AgendaError("Proyek ini tidak ada, sudah kamu pegang, atau sudah kamu minta.")
+        request_id = con.execute("INSERT INTO project_requests (project_id, requested_by) VALUES (?, ?)",
+                                 (project_id, user_id)).lastrowid
+        logs.add(con, user_id, f"Minta proyek: {_name(con, project_id)}")
+        return request_id
+
+
+def my_project_requests(con: sqlite3.Connection, user_id: int) -> list[sqlite3.Row]:
+    get_actor(con, user_id)
+    return con.execute("""SELECT r.*, p.name AS project FROM project_requests r JOIN projects p ON p.id = r.project_id
+                          WHERE r.requested_by = ? ORDER BY r.id DESC""", (user_id,)).fetchall()
+
+
+def pending_project_requests(con: sqlite3.Connection, user_id: int) -> list[sqlite3.Row]:
+    require(con, user_id, "project.manage")
+    return con.execute("""SELECT r.*, p.name AS project, u.full_name AS requester, now.full_name AS pic FROM project_requests r
+                          JOIN projects p ON p.id = r.project_id JOIN users u ON u.id = r.requested_by
+                          LEFT JOIN users now ON now.id = p.pic_id WHERE r.status = 'pending' ORDER BY r.id""").fetchall()
+
+
+def approve_project_request(con: sqlite3.Connection, user_id: int, request_id: int) -> None:
+    with transaction(con):
+        request = _pending_project_request(con, user_id, request_id)
+        # The account may have lost its role or been disabled since it asked.
+        _check_pic(con, request["requested_by"])
+        con.execute("UPDATE projects SET pic_id = ? WHERE id = ?", (request["requested_by"], request["project_id"]))
+        con.execute("UPDATE project_requests SET status = 'approved', decided_by = ?, decided_at = ? WHERE id = ?",
+                    (user_id, clock.utc_now(), request_id))
+        logs.add(con, user_id, f"Acc permintaan proyek: {request['project']}, PIC {request['requester']}")
+
+
+def reject_project_request(con: sqlite3.Connection, user_id: int, request_id: int, reason: str) -> None:
+    if not reason.strip():
+        raise AgendaError("Alasan penolakan wajib diisi.")
+    with transaction(con):
+        request = _pending_project_request(con, user_id, request_id)
+        con.execute("UPDATE project_requests SET status = 'rejected', decided_by = ?, decided_at = ?, reason = ? WHERE id = ?",
+                    (user_id, clock.utc_now(), reason.strip(), request_id))
+        logs.add(con, user_id, f"Tolak permintaan proyek: {request['project']}, dari {request['requester']}")
+
+
+def contents(con: sqlite3.Connection, user_id: int, project_id: int) -> dict[str, int]:
+    """What delete_project would remove along with the project."""
+    require(con, user_id, "project.manage", project_id)
+    return {table: con.execute(f"SELECT count(*) FROM {table} WHERE project_id = ?", (project_id,)).fetchone()[0]
+            for table in _CONTENTS}
+
+
+def delete_project(con: sqlite3.Connection, user_id: int, project_id: int) -> None:
+    """Deletes its tasks and requests too. Accounts stay."""
+    with transaction(con):
+        count = contents(con, user_id, project_id)
+        name = _name(con, project_id)
+        for table in _CONTENTS:
+            con.execute(f"DELETE FROM {table} WHERE project_id = ?", (project_id,))
+        con.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+        logs.add(con, user_id, f"Hapus proyek: {name} ({count['tasks']} tugas)")
 
 
 def role_tree(con: sqlite3.Connection, user_id: int) -> dict:
@@ -146,6 +227,23 @@ def role_tree(con: sqlite3.Connection, user_id: int) -> dict:
                                  "members": [people[uid] for uid in ids]})
     tree["others"] = [p for uid, p in people.items() if uid not in placed]
     return tree
+
+
+def _may_request(con: sqlite3.Connection, user_id: int) -> None:
+    # Whoever may choose the PIC has no need to ask.
+    if "project.manage" in require(con, user_id, "task.manage").permissions:
+        raise PermissionDenied()
+
+
+def _pending_project_request(con: sqlite3.Connection, user_id: int, request_id: int) -> sqlite3.Row:
+    row = next((r for r in pending_project_requests(con, user_id) if r["id"] == request_id), None)
+    if row is None:
+        raise AgendaError("Permintaan tidak ada atau sudah diputuskan.")
+    return row
+
+
+def _name(con: sqlite3.Connection, project_id: int) -> str:
+    return con.execute("SELECT name FROM projects WHERE id = ?", (project_id,)).fetchone()["name"]
 
 
 def _new_code(con: sqlite3.Connection, name: str) -> str:

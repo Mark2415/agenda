@@ -11,7 +11,7 @@ from typing import Iterator
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = ROOT / "database" / "schema.sql"  # always the newest version
 MIGRATIONS = ROOT / "database" / "migrations"
-VERSION = 3
+VERSION = 4
 
 
 def setting(name: str, env_file: Path = ROOT / ".env") -> str | None:

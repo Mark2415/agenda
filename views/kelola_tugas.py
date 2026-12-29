@@ -93,6 +93,10 @@ with db.session() as con:
                 if st.form_submit_button("Simpan", type="primary"):
                     ui.run(lambda: tasks.update_task(con, uid, task_id, title, description, chosen, priority, deadline),
                            "Tugas disimpan.")
+            with st.popover("Hapus tugas", icon=":material/delete:", key=f"delete{task_id}"):
+                st.markdown(f"Hapus **{ui.plain(task['title'])}**? Tidak bisa dikembalikan.")
+                if st.button("Ya, hapus", type="primary", key=f"confirm{task_id}"):
+                    ui.run(lambda: tasks.delete_task(con, uid, task_id), "Tugas dihapus.")
 
     with look:
         chosen_project = st.selectbox("Proyek", list(managed), format_func=managed.get, key="look")

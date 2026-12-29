@@ -9,7 +9,7 @@ import secrets
 import sqlite3
 from datetime import datetime, timezone
 
-from core import clock, colors
+from core import clock, colors, logs
 from core.access import ADMIN_LEVEL, PERMISSIONS, get_actor, require, role_permissions
 from core.db import transaction
 from core.errors import AgendaError
@@ -60,6 +60,7 @@ def _allow_login(con: sqlite3.Connection, user_id: int, valid: bool) -> bool:
             return False
         if valid:
             con.execute("UPDATE users SET failed_logins = 0, locked_until = NULL, last_seen = ? WHERE id = ?", (now, user_id))
+            logs.add(con, user_id, "Login")
             return True
         failed = user["failed_logins"] + 1
         if failed < MAX_FAILED_LOGINS:
@@ -68,6 +69,7 @@ def _allow_login(con: sqlite3.Connection, user_id: int, valid: bool) -> bool:
         until = clock.utc_now(LOCK_MINUTES)
         con.execute("UPDATE users SET failed_logins = 0, locked_until = ? WHERE id = ?", (until, user_id))
         con.execute("INSERT INTO login_locks (user_id, locked_at, locked_until) VALUES (?, ?, ?)", (user_id, now, until))
+        logs.add(con, user_id, f"Akun terkunci: salah password {MAX_FAILED_LOGINS} kali")
         return False
 
 
@@ -91,6 +93,7 @@ def unlock(con: sqlite3.Connection, user_id: int, target_id: int) -> None:
         require(con, user_id, "user.manage")
         con.execute("UPDATE users SET failed_logins = 0, locked_until = NULL WHERE id = ?", (target_id,))
         close_lock_notice(con, user_id, target_id)
+        logs.add(con, user_id, f"Buka kunci akun: {_username(con, target_id)}")
 
 
 def touch(con: sqlite3.Connection, user_id: int) -> None:
@@ -122,14 +125,18 @@ def create_first_admin(con: sqlite3.Connection, username: str, full_name: str, p
     with transaction(con):
         if has_users(con):
             raise AgendaError("Admin pertama sudah dibuat.")
-        return _insert_user(con, username, full_name, password_hash, 1)
+        new_id = _insert_user(con, username, full_name, password_hash, 1)
+        logs.add(con, new_id, "Buat Admin pertama")
+        return new_id
 
 
 def create_user(con: sqlite3.Connection, user_id: int, username: str, full_name: str, password: str, role_id: int) -> int:
     password_hash = hash_password(password)
     with transaction(con):
         require(con, user_id, "user.manage")
-        return _insert_user(con, username, full_name, password_hash, role_id)
+        new_id = _insert_user(con, username, full_name, password_hash, role_id)
+        logs.add(con, user_id, f"Buat akun: {_username(con, new_id)}")
+        return new_id
 
 
 def list_users(con: sqlite3.Connection, user_id: int) -> list[sqlite3.Row]:
@@ -153,6 +160,7 @@ def update_user(con: sqlite3.Connection, user_id: int, target_id: int, full_name
                                 WHERE u.is_active = 1 AND r.level = ?""", (ADMIN_LEVEL,)).fetchone()[0]
         if admins == 0:
             raise AgendaError("Harus ada minimal satu Admin aktif.")
+        logs.add(con, user_id, f"Ubah akun: {_username(con, target_id)}")
 
 
 def reset_password(con: sqlite3.Connection, user_id: int, target_id: int, password: str) -> None:
@@ -162,6 +170,7 @@ def reset_password(con: sqlite3.Connection, user_id: int, target_id: int, passwo
         if con.execute("UPDATE users SET password_hash = ? WHERE id = ?", (password_hash, target_id)).rowcount == 0:
             raise AgendaError("Akun tidak ditemukan.")
         con.execute("UPDATE users SET failed_logins = 0, locked_until = NULL WHERE id = ?", (target_id,))
+        logs.add(con, user_id, f"Reset password: {_username(con, target_id)}")
 
 
 def change_password(con: sqlite3.Connection, user_id: int, current: str, new: str) -> None:
@@ -169,7 +178,10 @@ def change_password(con: sqlite3.Connection, user_id: int, current: str, new: st
     stored = con.execute("SELECT password_hash FROM users WHERE id = ?", (user_id,)).fetchone()[0]
     if not verify_password(current, stored):
         raise AgendaError("Password lama salah.")
-    con.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new), user_id))
+    password_hash = hash_password(new)
+    with transaction(con):
+        con.execute("UPDATE users SET password_hash = ? WHERE id = ?", (password_hash, user_id))
+        logs.add(con, user_id, "Ganti password sendiri")
 
 
 def save_preferences(con: sqlite3.Connection, user_id: int, theme: tuple[str, str, str, str], task_view: str) -> None:
@@ -191,8 +203,10 @@ def request_account(con: sqlite3.Connection, user_id: int, project_id: int, user
         username = _free_username(con, username)
         if con.execute("SELECT 1 FROM account_requests WHERE username = ? AND status = 'pending'", (username,)).fetchone():
             raise AgendaError("Username ini sudah diajukan dan masih menunggu.")
-        return con.execute("INSERT INTO account_requests (project_id, requested_by, username, full_name) VALUES (?, ?, ?, ?)",
-                           (project_id, user_id, username, _name(full_name))).lastrowid
+        new_id = con.execute("INSERT INTO account_requests (project_id, requested_by, username, full_name) VALUES (?, ?, ?, ?)",
+                             (project_id, user_id, username, _name(full_name))).lastrowid
+        logs.add(con, user_id, f"Ajukan akun: {username}")
+        return new_id
 
 
 def list_account_requests(con: sqlite3.Connection, user_id: int) -> list[sqlite3.Row]:
@@ -214,14 +228,16 @@ def approve_account(con: sqlite3.Connection, user_id: int, request_id: int, user
         con.execute("INSERT INTO project_members (project_id, user_id) VALUES (?, ?)", (request["project_id"], new_id))
         con.execute("UPDATE account_requests SET status = 'approved', decided_by = ?, decided_at = ? WHERE id = ?",
                     (user_id, clock.utc_now(), request_id))
+        logs.add(con, user_id, f"Acc permohonan akun: {_username(con, new_id)}")
         return new_id
 
 
 def reject_account(con: sqlite3.Connection, user_id: int, request_id: int, reason: str) -> None:
     with transaction(con):
-        _pending_account(con, user_id, request_id)
+        request = _pending_account(con, user_id, request_id)
         con.execute("UPDATE account_requests SET status = 'rejected', decided_by = ?, decided_at = ?, reason = ? WHERE id = ?",
                     (user_id, clock.utc_now(), _reason(reason), request_id))
+        logs.add(con, user_id, f"Tolak permohonan akun: {request['username']}")
 
 
 # --- roles ----------------------------------------------------------------------------------------
@@ -243,6 +259,7 @@ def create_role(con: sqlite3.Connection, user_id: int, name: str, level: int, pe
         role_id = con.execute("INSERT INTO roles (name, level) VALUES (?, ?)", (name, level)).lastrowid
         con.executemany("INSERT INTO role_permissions (role_id, permission) VALUES (?, ?)",
                         [(role_id, p) for p in sorted(set(permissions))])
+        logs.add(con, user_id, f"Buat role: {name}")
         return role_id
 
 
@@ -260,6 +277,13 @@ def _insert_user(con: sqlite3.Connection, username: str, full_name: str, passwor
     _role(con, role_id)
     return con.execute("INSERT INTO users (username, full_name, password_hash, role_id) VALUES (?, ?, ?, ?)",
                        (_free_username(con, username), _name(full_name), password_hash, role_id)).lastrowid
+
+
+def _username(con: sqlite3.Connection, user_id: int) -> str:
+    row = con.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+    if row is None:
+        raise AgendaError("Akun tidak ditemukan.")
+    return row["username"]
 
 
 def _free_username(con: sqlite3.Connection, username: str) -> str:
