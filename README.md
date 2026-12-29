@@ -1,6 +1,6 @@
 # Agenda
 
-Prototype aplikasi pembagian tugas: Streamlit, Python, SQLite lokal. Butuh Python 3.11 atau lebih baru (disarankan 3.12).
+Prototype aplikasi pembagian tugas: Streamlit, Python, SQLite lokal atau Turso. Butuh Python 3.11 atau lebih baru (disarankan 3.12).
 
 ## Menjalankan (Windows)
 
@@ -18,6 +18,8 @@ Mulai dari nol: tutup aplikasi, lalu ganti nama file itu.
 
 `python -m unittest`
 
+Tes Turso butuh server libSQL lokal (`sqld`): isi `TURSO_TEST_URL=http://127.0.0.1:8080`. Tanpa itu, tes tersebut dilewati.
+
 ## Isi
 
 ```
@@ -30,14 +32,22 @@ design/         rencana dan diagram
 jalankan.bat    menjalankan di Windows
 ```
 
-`database/migrations/` mengubah database lama otomatis saat aplikasi dibuka, setelah membuat cadangan (misalnya `agenda.db.v2.bak`).
+`database/migrations/` mengubah database lama otomatis saat aplikasi dibuka, setelah membuat cadangan (misalnya `agenda.db.v2.bak`). Di Turso tidak ada cadangan file: pakai fitur restore Turso (paket gratis: 1 hari terakhir).
 
 ## Deploy (Streamlit Community Cloud)
 
 - Pakai repo private. `.env` dan `secrets.toml` tidak ikut Git.
-- `database/agenda.db` ikut repo untuk sementara, lewat Git LFS. Isinya nama user dan hash password.
-- Advanced settings: Python 3.12, dan isi Secrets: `AGENDA_DB_PATH = "database/agenda.db"`. Login memakai akun dari database itu.
-- **Perubahan online belum permanen.** Setelah reboot atau deploy ulang, isi kembali ke `database/agenda.db` di repo. Untuk data asli, ganti dulu ke Turso.
+- Advanced settings: Python 3.12, dan isi Secrets:
+
+  ```
+  TURSO_DATABASE_URL = "libsql://NAMA.turso.io"
+  TURSO_AUTH_TOKEN = "token database, akses Read & Write"
+  ```
+
+- Data ada di Turso, jadi tetap aman saat reboot atau deploy ulang. Tanpa dua baris ini aplikasi memakai file SQLite yang hilang saat reboot.
+- Buat database Turso di region Amerika (Oregon), karena server Streamlit Community Cloud ada di sana. Region lain membuat halaman lambat.
+- Menyalin data lokal ke Turso yang masih kosong: `python -m database.copy_to_turso libsql://NAMA.turso.io`. Token ditanyakan saat dijalankan.
+- Kuota gratis Turso dihitung per bulan. Cek pemakaian di dashboard Turso.
 - Bila memulai dari database kosong, isi juga `AGENDA_SETUP_CODE = "kode panjang dan acak"`. Tanpa kode ini Admin pertama tidak bisa dibuat.
 - Login salah 3 kali mengunci akun 5 menit. Tetap batasi siapa yang bisa membuka aplikasi lewat menu Share.
 

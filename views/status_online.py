@@ -6,7 +6,7 @@ from core import accounts, clock, db
 from views import ui
 
 
-@st.fragment(run_every=30)
+@st.fragment(run_every=60)
 def table(uid: int) -> None:
     with db.session() as con:
         rows = accounts.presence(con, uid)

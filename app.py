@@ -1,12 +1,13 @@
 # 📪 Dibuat oleh Mark (github.com/Mark2415)
 """Aplikasi Agenda. Run: streamlit run app.py"""
 import hmac
+from contextlib import suppress
 
 import streamlit as st
 
 from core import accounts, clock, db
 from core.access import get_actor
-from core.errors import AgendaError, PermissionDenied
+from core.errors import AgendaError, DatabaseUnavailable, PermissionDenied
 from views import notify, ui
 
 st.set_page_config(page_title="Agenda", page_icon=":material/event_note:", layout="wide")
@@ -51,14 +52,14 @@ def login_form(con) -> None:
 
 @st.fragment(run_every=60)
 def heartbeat(user_id: int) -> None:
-    with db.session() as con:
+    with suppress(DatabaseUnavailable), db.session() as con:  # tries again by itself
         accounts.touch(con, user_id)
 
 
-@st.fragment(run_every=30)
+@st.fragment(run_every=60)
 def lock_notices(user_id: int) -> None:
     """On every page of an Admin; refreshes by itself, so a new lock shows without a click."""
-    with db.session() as con:
+    with suppress(DatabaseUnavailable), db.session() as con:
         for lock in accounts.lock_notices(con, user_id):
             with st.container(border=True, horizontal=True, vertical_alignment="center", key=f"lock{lock['id']}"):
                 state = f"terkunci sampai {clock.to_wib(lock['locked_until'])} WIB" if lock["locked"] else "sudah terbuka lagi"
@@ -122,8 +123,11 @@ def main() -> None:
         lock_notices(actor.id)
     try:
         navigation.run()
-    except PermissionDenied as e:
+    except (PermissionDenied, DatabaseUnavailable) as e:
         st.error(str(e))
 
 
-main()
+try:
+    main()
+except DatabaseUnavailable as e:
+    st.error(str(e))
