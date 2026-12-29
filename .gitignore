@@ -1,0 +1,13 @@
+*.db
+# Temporary, for the online trial: this one copy is allowed, through Git LFS.
+!database/agenda.db
+*.bak
+*.db-journal
+*.db-wal
+*.db-shm
+.streamlit/secrets.toml
+.env
+.venv/
+__pycache__/
+*.pyc
+.vscode/

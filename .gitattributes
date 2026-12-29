@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+*.bat text eol=crlf
+
+# Database files go to Git LFS, not into normal Git history.
+*.db filter=lfs diff=lfs merge=lfs -text

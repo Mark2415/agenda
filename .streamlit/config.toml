@@ -1,0 +1,7 @@
+[theme]
+# The per-account colours in views/ui.py are designed on a light base.
+base = "light"
+primaryColor = "#374151"
+
+[browser]
+gatherUsageStats = false
